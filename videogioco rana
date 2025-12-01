@@ -1,0 +1,399 @@
+<!doctype html>
+<html lang="it">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Frogger - La rana che attraversa la strada</title>
+  <style>
+    :root{--bg:#0b1220;--road:#3a3a3a;--grass:#2b6b2b;--water:#1f6fb3;--frog:#68d36b}
+    html,body{height:100%;margin:0;font-family:Inter,system-ui,Segoe UI,Roboto,"Helvetica Neue",Arial;background:linear-gradient(180deg,#091022 0%, #0f1b2b 100%);color:#fff}
+    .wrap{display:flex;align-items:center;justify-content:center;height:100%;padding:20px}
+    .game{background:linear-gradient(180deg,#112233,#0b1624);border-radius:12px;padding:16px;box-shadow:0 6px 30px rgba(0,0,0,.6);width:820px}
+    header{display:flex;align-items:center;justify-content:space-between;margin-bottom:8px}
+    header h1{font-size:18px;margin:0}
+    .hud{display:flex;gap:12px;align-items:center}
+    .hud div{background:rgba(255,255,255,0.04);padding:6px 10px;border-radius:8px;font-size:14px}
+    canvas{display:block;background:linear-gradient(#1a2b3a,#0f1b2b);border-radius:8px;width:788px;height:500px}
+    footer{margin-top:10px;font-size:13px;opacity:.8}
+    .controls{margin-top:8px;display:flex;gap:10px}
+    button{background:#1f77b4;border:none;padding:8px 12px;border-radius:8px;color:white;cursor:pointer}
+    button.secondary{background:transparent;border:1px solid rgba(255,255,255,.08)}
+    @media (max-width:900px){.game{width:100%}canvas{width:100%;height:420px}}
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="game">
+      <header>
+        <h1>Frogger — La rana che attraversa la strada</h1>
+        <div class="hud">
+          <div id="score">Punteggio: 0</div>
+          <div id="lives">Vite: 3</div>
+          <div id="level">Livello: 1</div>
+        </div>
+      </header>
+
+      <canvas id="game" width="788" height="500" tabindex="0"></canvas>
+
+      <div class="controls">
+        <button id="start">Avvia / Riprendi</button>
+        <button id="pause" class="secondary">Pausa</button>
+        <button id="restart" class="secondary">Riavvia</button>
+      </div>
+
+      <footer>
+        Usa le frecce o WASD per muovere la rana. Attraversa le strade evitando le auto e usa i tronchi per attraversare l'acqua.
+      </footer>
+    </div>
+  </div>
+
+<script>
+/*
+  Frogger-like game (Italian)
+  - Single-file HTML/JS game using canvas
+  - Arrow keys / WASD controls
+  - Levels, score, lives, enemies (cars), logs and turtles
+  - Simple collision and landing
+*/
+
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+canvas.focus();
+
+// HUD
+const scoreEl = document.getElementById('score');
+const livesEl = document.getElementById('lives');
+const levelEl = document.getElementById('level');
+const startBtn = document.getElementById('start');
+const pauseBtn = document.getElementById('pause');
+const restartBtn = document.getElementById('restart');
+
+let width = canvas.width;
+let height = canvas.height;
+
+// Grid
+const cols = 11; // classic Frogger width
+const rows = 13; // more vertical
+const cellW = Math.floor(width / cols);
+const cellH = Math.floor(height / rows);
+
+// Game state
+let score = 0;
+let level = 1;
+let lives = 3;
+let running = false;
+let lastTime = 0;
+let elapsed = 0;
+
+// Player (frog)
+const frog = {
+  col: Math.floor(cols/2),
+  row: rows-1,
+  size: Math.min(cellW, cellH)*0.8,
+  width: 0,
+  height: 0,
+  alive: true,
+  onLog: null
+};
+
+function resetFrog() {
+  frog.col = Math.floor(cols/2);
+  frog.row = rows-1;
+  frog.alive = true;
+  frog.onLog = null;
+}
+
+// Road & water layout (row indices)
+// rows counted from 0 at top
+const layout = {
+  safeTop: 0,
+  waterStart: 1, // rows reserved for water: 1..4
+  waterEnd: 4,
+  safeMiddle: 5,
+  roadStart: 6, // road rows: 6..8
+  roadEnd: 8,
+  grassBottom: 9,
+  playerRow: rows-1
+};
+
+// Entities: vehicles, logs, turtles
+class Entity {
+  constructor(x,y,w,h,v,type){this.x=x;this.y=y;this.w=w;this.h=h;this.v=v;this.type=type}
+  update(dt){this.x += this.v*dt}
+  draw(){
+    ctx.save();
+    if(this.type==='car'){ctx.fillStyle='#d9534f';ctx.fillRect(this.x,this.y,this.w,this.h);}
+    else if(this.type==='truck'){ctx.fillStyle='#c9302c';ctx.fillRect(this.x,this.y,this.w,this.h);}
+    else if(this.type==='log'){ctx.fillStyle='#8b5a2b';ctx.fillRect(this.x,this.y,this.w,this.h);}
+    else if(this.type==='turtle'){ctx.fillStyle='#2e8b57';ctx.fillRect(this.x,this.y,this.w,this.h);}
+    ctx.restore();
+  }
+}
+
+let vehicles = [];
+let logs = [];
+
+function spawnRowEntities(){
+  vehicles = [];
+  logs = [];
+  // road rows: 6-8
+  const roadRows = [6,7,8];
+  roadRows.forEach((r,i)=>{
+    const y = r*cellH + (cellH*0.2);
+    const speedBase = 70 + level*10 + i*20; // faster per row
+    const dir = i%2===0?1:-1; // alternate direction
+    const count = 3 + Math.min(3, level);
+    for(let k=0;k<count;k++){
+      const w = cellW * (Math.random()*1.2 + 0.6);
+      const spacing = cellW*3 + Math.random()*cellW*2;
+      const x = dir>0 ? -k*spacing : width + k*spacing;
+      vehicles.push(new Entity(x,y,w,cellH*0.6,dir*speedBase,'car'));
+    }
+  });
+
+  // water rows: 1-4
+  const waterRows = [1,2,3,4];
+  waterRows.forEach((r,i)=>{
+    const y = r*cellH + (cellH*0.25);
+    const speedBase = 40 + level*8 + i*10;
+    const dir = i%2===1?1:-1;
+    const count = 2 + Math.min(3, Math.floor(level/2));
+    for(let k=0;k<count;k++){
+      const w = cellW * (2 + Math.random()*1.5);
+      const spacing = cellW*4 + Math.random()*cellW*3;
+      const x = dir>0 ? -k*spacing : width + k*spacing;
+      logs.push(new Entity(x,y,w,cellH*0.6,dir*speedBase,'log'));
+    }
+  });
+}
+
+spawnRowEntities();
+
+// Input
+const input = {left:false,right:false,up:false,down:false};
+window.addEventListener('keydown', (e)=>{
+  if(['ArrowLeft','ArrowRight','ArrowUp','ArrowDown','a','d','w','s'].includes(e.key)) e.preventDefault();
+  if(e.key==='ArrowLeft' || e.key==='a'){moveFrog(-1,0)}
+  if(e.key==='ArrowRight' || e.key==='d'){moveFrog(1,0)}
+  if(e.key==='ArrowUp' || e.key==='w'){moveFrog(0,-1)}
+  if(e.key==='ArrowDown' || e.key==='s'){moveFrog(0,1)}
+});
+
+function moveFrog(dc, dr){
+  if(!running) return;
+  if(!frog.alive) return;
+  const newCol = frog.col + dc;
+  const newRow = frog.row + dr;
+  if(newCol<0||newCol>=cols||newRow<0||newRow>=rows) return;
+  frog.col = newCol;
+  frog.row = newRow;
+  frog.onLog = null;
+  checkLanding();
+}
+
+function checkLanding(){
+  // landing on safe top (goal)
+  if(frog.row <= layout.waterStart){
+    // reached top safe
+    score += 100 * level;
+    levelUpIfNeeded();
+    resetFrog();
+    return;
+  }
+}
+
+function levelUpIfNeeded(){
+  // For simplicity every 3 goals increase level
+  if(score >= level*300){
+    level++;
+    spawnRowEntities();
+  }
+}
+
+// Collision helpers
+function rectsOverlap(a,b){
+  return !(a.x + a.w < b.x || a.x > b.x + b.w || a.y + a.h < b.y || a.y > b.y + b.h);
+}
+
+function update(dt){
+  // update vehicles
+  vehicles.forEach(v=>{
+    v.update(dt);
+    // wrap around
+    if(v.v>0 && v.x>width + 200) v.x = -400 - Math.random()*200;
+    if(v.v<0 && v.x < -400) v.x = width + 200 + Math.random()*200;
+  });
+  logs.forEach(l=>{
+    l.update(dt);
+    if(l.v>0 && l.x>width + 400) l.x = -600 - Math.random()*200;
+    if(l.v<0 && l.x < -600) l.x = width + 400 + Math.random()*200;
+  });
+
+  // frog movement when on log
+  frog.onLog = null;
+  // check if frog is on water rows
+  if(frog.row >= layout.waterStart && frog.row <= layout.waterEnd){
+    // check logs
+    const frogRect = {
+      x: frog.col*cellW + (cellW - frog.size)/2,
+      y: frog.row*cellH + (cellH - frog.size)/2,
+      w: frog.size,
+      h: frog.size
+    };
+    let onSomething = false;
+    for(const l of logs){
+      const logRect = {x:l.x,y:l.y,w:l.w,h:l.h};
+      if(rectsOverlap(frogRect, logRect)){
+        onSomething = true;
+        frog.onLog = l;
+        break;
+      }
+    }
+    if(!onSomething){
+      // frog drowns
+      killFrog('water');
+    } else {
+      // ride the log
+      // move frog along with log velocity
+      const dx = frog.onLog.v * dt;
+      const px = frog.col*cellW + (cellW - frog.size)/2 + dx;
+      // compute new col based on px, but only if it crosses cell boundaries
+      const newCol = Math.round((px - (cellW - frog.size)/2) / cellW);
+      frog.col = Math.max(0, Math.min(cols-1, newCol));
+    }
+  }
+
+  // check collisions with vehicles if frog in road area
+  if(frog.row >= layout.roadStart && frog.row <= layout.roadEnd){
+    const frogRect = {
+      x: frog.col*cellW + (cellW - frog.size)/2,
+      y: frog.row*cellH + (cellH - frog.size)/2,
+      w: frog.size,
+      h: frog.size
+    };
+    for(const v of vehicles){
+      const vRect = {x:v.x,y:v.y,w:v.w,h:v.h};
+      if(rectsOverlap(frogRect, vRect)){
+        killFrog('car');
+        break;
+      }
+    }
+  }
+}
+
+function killFrog(reason){
+  frog.alive = false;
+  lives -= 1;
+  if(lives <= 0){
+    running = false;
+    // game over
+  }
+  // small penalty
+  score = Math.max(0, score - 50);
+  setTimeout(()=>{
+    resetFrog();
+    frog.alive = true;
+  }, 700);
+}
+
+function drawGrid(){
+  // draw background bands (water, grass, road)
+  for(let r=0;r<rows;r++){
+    const y = r*cellH;
+    if(r>=layout.waterStart && r<=layout.waterEnd){
+      ctx.fillStyle = '#1f6fb3'; ctx.fillRect(0,y,width,cellH);
+      // waves
+      for(let i=0;i<6;i++){ctx.globalAlpha=0.06;ctx.fillRect((i*150 + (r*10))%width, y+cellH*0.6, 80, 6);}
+    } else if(r>=layout.roadStart && r<=layout.roadEnd){
+      ctx.fillStyle = '#3a3a3a'; ctx.fillRect(0,y,width,cellH);
+      // lanes
+      ctx.globalAlpha = 0.08; ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, y + cellH*0.2, width, 2); ctx.fillRect(0, y + cellH*0.6, width, 2);
+      ctx.globalAlpha = 1;
+    } else {
+      ctx.fillStyle = '#2b6b2b'; ctx.fillRect(0,y,width,cellH);
+    }
+  }
+}
+
+function drawFrog(){
+  const x = frog.col*cellW + (cellW - frog.size)/2;
+  const y = frog.row*cellH + (cellH - frog.size)/2;
+  ctx.save();
+  ctx.translate(x + frog.size/2, y + frog.size/2);
+  ctx.rotate(0);
+  ctx.translate(- (x + frog.size/2), - (y + frog.size/2));
+  // body
+  ctx.fillStyle = '#68d36b';
+  ctx.beginPath(); ctx.ellipse(x + frog.size/2, y + frog.size/2, frog.size*0.45, frog.size*0.4, 0, 0, Math.PI*2); ctx.fill();
+  // eyes
+  ctx.fillStyle = '#fff'; ctx.beginPath(); ctx.arc(x + frog.size*0.3, y + frog.size*0.25, frog.size*0.08, 0, Math.PI*2); ctx.fill();
+  ctx.beginPath(); ctx.arc(x + frog.size*0.7, y + frog.size*0.25, frog.size*0.08, 0, Math.PI*2); ctx.fill();
+  ctx.fillStyle = '#000'; ctx.beginPath(); ctx.arc(x + frog.size*0.3, y + frog.size*0.24, frog.size*0.03, 0, Math.PI*2); ctx.fill();
+  ctx.beginPath(); ctx.arc(x + frog.size*0.7, y + frog.size*0.24, frog.size*0.03, 0, Math.PI*2); ctx.fill();
+  ctx.restore();
+}
+
+function draw(){
+  // clear
+  ctx.clearRect(0,0,width,height);
+  // background grid
+  drawGrid();
+  // draw logs
+  logs.forEach(l=>l.draw());
+  // draw vehicles
+  vehicles.forEach(v=>v.draw());
+  // draw frog
+  drawFrog();
+}
+
+function gameLoop(ts){
+  if(!lastTime) lastTime = ts;
+  const dt = (ts - lastTime)/1000; // seconds
+  lastTime = ts;
+  if(running){
+    update(dt);
+    draw();
+  } else {
+    // draw still frame
+    draw();
+    // overlay if game paused or over
+    if(lives <= 0){
+      ctx.save(); ctx.fillStyle='rgba(0,0,0,0.6)'; ctx.fillRect(0,0,width,height);
+      ctx.fillStyle='white'; ctx.font='32px sans-serif'; ctx.textAlign='center'; ctx.fillText('GAME OVER', width/2, height/2 - 10);
+      ctx.font='18px sans-serif'; ctx.fillText('Premi Avvia per riavviare', width/2, height/2 + 24);
+      ctx.restore();
+    } else if(!running){
+      ctx.save(); ctx.fillStyle='rgba(0,0,0,0.25)'; ctx.fillRect(0,0,width,height);
+      ctx.fillStyle='white'; ctx.font='20px sans-serif'; ctx.textAlign='center'; ctx.fillText('PAUSA', width/2, height/2);
+      ctx.restore();
+    }
+  }
+
+  // update HUD
+  scoreEl.textContent = `Punteggio: ${score}`;
+  livesEl.textContent = `Vite: ${lives}`;
+  levelEl.textContent = `Livello: ${level}`;
+
+  window.requestAnimationFrame(gameLoop);
+}
+
+// Controls
+startBtn.addEventListener('click', ()=>{
+  if(lives<=0){score=0;level=1;lives=3;spawnRowEntities();}
+  running = true;
+});
+pauseBtn.addEventListener('click', ()=>{running = false;});
+restartBtn.addEventListener('click', ()=>{score=0;level=1;lives=3;resetFrog();spawnRowEntities();running=true;});
+
+// Resize handling
+window.addEventListener('resize', ()=>{
+  // keep canvas logical size fixed; could be improved to scale
+});
+
+// start loop
+window.requestAnimationFrame(gameLoop);
+
+</script>
+</body>
+</html>
